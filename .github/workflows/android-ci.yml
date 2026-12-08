@@ -5,10 +5,23 @@ on:
     branches:
       - main
       - 'feature/**'
+      - 'fix/**'
+    tags:
+      - 'v*'
   pull_request:
     branches:
       - main
+      - 'feature/**'
   workflow_dispatch:
+    inputs:
+      libxray_repo:
+        description: 'libXray source repo (owner/name). Blank = repo variable LIBXRAY_REPO, else this repo.'
+        required: false
+        default: ''
+      libxray_ref:
+        description: 'libXray branch, tag or commit SHA. Blank = repo variable LIBXRAY_REF, else feature/ssh-payload-engine.'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -17,11 +30,23 @@ concurrency:
   group: android-ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Where the libXray (SSH/payload) Go source is cloned from. Resolution order:
+#   1. workflow_dispatch input
+#   2. repository variable (Settings > Secrets and variables > Actions > Variables)
+#   3. this repository, branch feature/ssh-payload-engine
+# Set LIBXRAY_REPO / LIBXRAY_REF as repository variables on each fork to point the build
+# at that fork's own libXray repo or branch. A commit SHA in LIBXRAY_REF pins the build.
+env:
+  LIBXRAY_REPO: ${{ inputs.libxray_repo || vars.LIBXRAY_REPO || github.repository }}
+  LIBXRAY_REF: ${{ inputs.libxray_ref || vars.LIBXRAY_REF || 'feature/ssh-payload-engine' }}
+
 jobs:
   build-android:
     name: Build libXray AAR and V2-TUN APK
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    outputs:
+      variant: ${{ steps.signing.outputs.variant }}
 
     steps:
       - name: Check out V2-TUN
@@ -30,14 +55,48 @@ jobs:
           fetch-depth: 1
           lfs: true
 
+      # Fail early with a clear message instead of a cryptic checkout error. A fork created
+      # from the web UI usually has only the default branch, so the libXray branch may be
+      # missing there. There is deliberately no silent fallback to someone else's repository.
+      # For a private libXray repo, add a read-only token as the LIBXRAY_TOKEN secret.
+      - name: Verify libXray source exists
+        shell: bash
+        env:
+          LIBXRAY_TOKEN: ${{ secrets.LIBXRAY_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          echo "libXray source: ${LIBXRAY_REPO} @ ${LIBXRAY_REF}"
+          if [[ "${LIBXRAY_REF}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "Ref is a commit SHA; skipping the branch/tag existence check."
+            exit 0
+          fi
+          remote="https://x-access-token:${LIBXRAY_TOKEN}@github.com/${LIBXRAY_REPO}.git"
+          if ! git ls-remote --exit-code "$remote" "refs/heads/${LIBXRAY_REF}" "refs/tags/${LIBXRAY_REF}" >/dev/null 2>&1; then
+            echo "::error title=libXray source not found::Branch or tag '${LIBXRAY_REF}' was not found in '${LIBXRAY_REPO}'. Push that branch to the repo, or set the LIBXRAY_REPO / LIBXRAY_REF repository variables (or run the workflow manually with the inputs)."
+            exit 1
+          fi
+
       - name: Check out SSH-enabled libXray
         uses: actions/checkout@v4
         with:
-          repository: ${{ github.repository }}
-          ref: feature/ssh-payload-engine
+          repository: ${{ env.LIBXRAY_REPO }}
+          ref: ${{ env.LIBXRAY_REF }}
           path: libxray
           fetch-depth: 1
-          token: ${{ github.token }}
+          token: ${{ secrets.LIBXRAY_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Record libXray commit
+        shell: bash
+        run: |
+          sha="$(git -C libxray rev-parse HEAD)"
+          echo "libXray commit: ${sha}"
+          {
+            echo "### libXray source"
+            echo "- repo: \`${LIBXRAY_REPO}\`"
+            echo "- ref: \`${LIBXRAY_REF}\`"
+            echo "- commit: \`${sha}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Set up Java
         uses: actions/setup-java@v4
@@ -106,14 +165,44 @@ jobs:
           cp libxray/libXray.aar app/libs/libXray.aar
           ls -lh app/libs/libXray.aar
 
-      - name: Run V2-TUN unit tests and assemble release APK
-        run: ./gradlew :app:testDebugUnitTest :app:assembleRelease --no-daemon --stacktrace
+      - name: Decode signing keystore and select APK variant
+        id: signing
+        shell: bash
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          LOCAL_PROPERTIES: ${{ secrets.LOCAL_PROPERTIES }}
+        run: |
+          set -euo pipefail
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$LOCAL_PROPERTIES" ]; then
+            echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > app/release.keystore
+            test -s app/release.keystore
+            chmod 600 app/release.keystore
+            echo "variant=release" >> "$GITHUB_OUTPUT"
+            echo "Signing secrets found; building release APK."
+          else
+            echo "variant=debug" >> "$GITHUB_OUTPUT"
+            echo "Signing secrets unavailable (e.g. pull request from a fork); building debug APK."
+          fi
 
-      - name: Upload release APK
+      - name: Run V2-TUN unit tests and assemble selected APK
+        env:
+          LOCAL_PROPERTIES: ${{ secrets.LOCAL_PROPERTIES }}
+        run: |
+          if [ "${{ steps.signing.outputs.variant }}" = "release" ]; then
+            ./gradlew :app:testDebugUnitTest :app:assembleRelease --no-daemon --stacktrace
+          else
+            ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon --stacktrace
+          fi
+
+      - name: Remove signing material
+        if: always()
+        run: rm -f app/release.keystore
+
+      - name: Upload selected APK
         uses: actions/upload-artifact@v4
         with:
-          name: V2-TUN-release-${{ github.sha }}
-          path: app/build/outputs/apk/release/app-release.apk
+          name: V2-TUN-${{ steps.signing.outputs.variant }}-${{ github.sha }}
+          path: app/build/outputs/apk/${{ steps.signing.outputs.variant }}/app-${{ steps.signing.outputs.variant }}.apk
           if-no-files-found: error
           retention-days: 14
 
@@ -135,3 +224,27 @@ jobs:
             app/build/reports/**
           if-no-files-found: ignore
           retention-days: 7
+
+  # Runs only for version tags (v*) when the APK was signed with the release key.
+  publish-release:
+    name: Attach signed APK to the release
+    needs: build-android
+    if: startsWith(github.ref, 'refs/tags/v') && needs.build-android.outputs.variant == 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download the signed APK
+        uses: actions/download-artifact@v4
+        with:
+          name: V2-TUN-release-${{ github.sha }}
+          path: dist
+
+      - name: Name the APK after the tag
+        run: mv dist/app-release.apk "dist/V2-TUN-${GITHUB_REF_NAME}.apk"
+
+      - name: Create or update the GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/V2-TUN-${{ github.ref_name }}.apk
+          generate_release_notes: true
