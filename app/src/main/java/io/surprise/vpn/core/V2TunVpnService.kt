@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
@@ -40,11 +41,13 @@ import kotlinx.coroutines.withContext
 import libXray.DialerController
 import libXray.LibXray
 import java.io.File
+import java.io.RandomAccessFile
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.Socket
 import java.util.Collections
+import java.util.Locale
 
 /**
  * Used once the service is gone. With no VPN installed there is nothing to protect
@@ -70,9 +73,18 @@ class V2TunVpnService : VpnService() {
     private var payloadEngine: PayloadTunnelEngine? = null
     private var currentSettings = AppSettings()
     private var coreLogFile: File? = null
-    private var coreLogOffset = 0
+    private var coreLogOffset = 0L
     private var statsBaselineRx = 0L
     private var statsBaselineTx = 0L
+    private var ownBaselineRx = 0L
+    private var ownBaselineTx = 0L
+    private var cachedTunName: String? = null
+
+    // Default (physical) network tracking. `defaultNetwork` is what is active right now;
+    // `lastDefaultNetwork` is only used to tell a real network switch from the first callback.
+    @Volatile private var defaultNetwork: Network? = null
+    @Volatile private var lastDefaultNetwork: Network? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     private val dialerController = object : DialerController {
         override fun protectFd(fd: Long): Boolean = runCatching {
@@ -221,11 +233,16 @@ class V2TunVpnService : VpnService() {
             .setConfigureIntent(configureIntent())
         applyAppRouting(builder, currentSettings)
         addDnsServers(builder, currentSettings)
-        if (currentSettings.ipv6Enabled) {
-            runCatching {
-                builder.addAddress(TUN_IPV6_ADDRESS, 128)
-                builder.addRoute("::", 0)
-            }.onFailure { TunnelLogs.app("IPv6 interface setup failed: ${it.message}", "WARN") }
+        // Always capture IPv6. Without a ::/0 route on the TUN, IPv6 traffic skips the tunnel
+        // entirely on networks that provide it, which is a leak whether or not the IPv6
+        // setting is on. With the setting off, apps still prefer IPv4 for DNS and these
+        // packets simply follow the same tunnel routing instead of bypassing it.
+        runCatching {
+            builder.addAddress(TUN_IPV6_ADDRESS, 128)
+            builder.addRoute("::", 0)
+        }.onFailure { TunnelLogs.app("IPv6 interface setup failed: ${it.message}", "WARN") }
+        if (!currentSettings.ipv6Enabled) {
+            TunnelLogs.app("IPv6 is off: IPv6 traffic is still captured so it cannot bypass the tunnel", "INFO")
         }
 
         // Register protection and install the selected resolver before establishing
@@ -255,7 +272,7 @@ class V2TunVpnService : VpnService() {
         val logDirectory = File(filesDir, "logs").apply { mkdirs() }
         coreLogFile = File(logDirectory, "xray-error.log")
         runCatching { coreLogFile?.delete() }
-        coreLogOffset = 0
+        coreLogOffset = 0L
         val sshProxyPort = if (runtimeProfile.protocol == VpnProtocol.SSH) {
             val engine = SshTunnelEngine(runtimeProfile)
             sshEngine = engine
@@ -280,6 +297,8 @@ class V2TunVpnService : VpnService() {
         }.onFailure {
             TunnelLogs.app("Could not pin VPN to the underlying network: ${it.message}", "WARN")
         }
+        // Keep the underlying network current and detect real network switches.
+        registerNetworkWatcher()
         TunnelLogs.app("TUN interface established (fd ${pfd.fd})")
         val xrayDnsServers = underlyingDnsServers
         TunnelLogs.app(
@@ -306,6 +325,9 @@ class V2TunVpnService : VpnService() {
 
         statsBaselineRx = android.net.TrafficStats.getTotalRxBytes().coerceAtLeast(0)
         statsBaselineTx = android.net.TrafficStats.getTotalTxBytes().coerceAtLeast(0)
+        val myUid = android.os.Process.myUid()
+        ownBaselineRx = android.net.TrafficStats.getUidRxBytes(myUid).coerceAtLeast(0)
+        ownBaselineTx = android.net.TrafficStats.getUidTxBytes(myUid).coerceAtLeast(0)
         val connectedAt = System.currentTimeMillis()
         TunnelState.update {
             it.copy(
@@ -334,17 +356,11 @@ class V2TunVpnService : VpnService() {
         monitorJob?.cancel()
         monitorJob = scope.launch {
             var tick = 0
-            var lastNetwork = activeNetworkLabel()
             while (isActive) {
                 val current = TunnelState.state.value
                 if (current.status != ConnectionStatus.CONNECTED) break
                 val profile = currentProfile
                 val network = activeNetworkLabel()
-                if (network != lastNetwork) {
-                    TunnelLogs.app("Network changed from $lastNetwork to $network", "INFO")
-                    lastNetwork = network
-                    if (currentSettings.autoReconnect && profile != null) scheduleReconnect(profile)
-                }
                 val stats = readTunStats()
                 val latency = if (tick % 8 == 0 && profile != null) {
                     tcpLatency(profile)
@@ -355,7 +371,7 @@ class V2TunVpnService : VpnService() {
                         uploadBytes = stats.second,
                         latencyMs = latency,
                         networkLabel = network,
-                        tunName = findTunInterfaceName()
+                        tunName = tunInterfaceName()
                     )
                 }
                 if (tick % 6 == 0) {
@@ -368,50 +384,132 @@ class V2TunVpnService : VpnService() {
         }
     }
 
+    /**
+     * Watches the default physical network. It keeps the VPN's underlying network current and
+     * triggers an automatic reconnect only when the default network actually changes, instead
+     * of guessing from a transport label (which flapped whenever Wi-Fi and mobile data were
+     * both up).
+     *
+     * The app is excluded from its own VPN, so this callback sees the physical network. If a
+     * routing mode ever routes the app itself through the tunnel, only the VPN network is
+     * reported; that is ignored here and the label falls back to scanning networks.
+     */
+    private fun registerNetworkWatcher() {
+        unregisterNetworkWatcher()
+        val connectivity = getSystemService(ConnectivityManager::class.java) ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val caps = connectivity.getNetworkCapabilities(network)
+                if (caps == null || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
+                val previous = lastDefaultNetwork
+                lastDefaultNetwork = network
+                defaultNetwork = network
+                runCatching { setUnderlyingNetworks(arrayOf(network)) }
+                    .onFailure {
+                        TunnelLogs.app("Could not update the underlying network: ${it.message}", "WARN")
+                    }
+                if (previous == null || previous == network) return
+                TunnelLogs.app("Default network changed (${networkLabel(caps)})", "INFO")
+                val profile = currentProfile
+                if (currentSettings.autoReconnect && profile != null &&
+                    TunnelState.state.value.status == ConnectionStatus.CONNECTED
+                ) {
+                    scheduleReconnect(profile)
+                }
+            }
+
+            override fun onLost(network: Network) {
+                if (defaultNetwork == network) defaultNetwork = null
+            }
+        }
+        runCatching {
+            connectivity.registerDefaultNetworkCallback(callback)
+            networkCallback = callback
+        }.onFailure {
+            TunnelLogs.app("Could not watch network changes: ${it.message}", "WARN")
+        }
+    }
+
+    private fun unregisterNetworkWatcher() {
+        networkCallback?.let { callback ->
+            runCatching {
+                getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(callback)
+            }
+        }
+        networkCallback = null
+        defaultNetwork = null
+        lastDefaultNetwork = null
+    }
+
     private fun startCoreLogTail() {
         logJob?.cancel()
         logJob = scope.launch {
             while (isActive) {
-                runCatching {
-                    val file = coreLogFile ?: return@runCatching
-                    if (!file.exists()) return@runCatching
-                    if (file.length() > MAX_CORE_LOG_BYTES) {
-                        file.writeText("")
-                        coreLogOffset = 0
-                    }
-                    val text = file.readText()
-                    if (text.length < coreLogOffset) coreLogOffset = 0
-                    if (text.length > coreLogOffset) {
-                        text.substring(coreLogOffset)
-                            .lineSequence()
-                            .map { it.trim() }
-                            .filter { it.isNotEmpty() }
-                            .forEach { TunnelLogs.core(it) }
-                        coreLogOffset = text.length
-                    }
-                }
+                runCatching { drainCoreLog() }
                 delay(1500)
             }
         }
     }
 
+    /**
+     * Reads only the bytes added since the last pass instead of re-reading the whole file, and
+     * only consumes complete lines so a half-written line (or a split multi-byte character) is
+     * never emitted. The offset is in bytes.
+     */
+    private fun drainCoreLog() {
+        val file = coreLogFile ?: return
+        if (!file.exists()) return
+        val length = file.length()
+        if (length > MAX_CORE_LOG_BYTES) {
+            file.writeText("")
+            coreLogOffset = 0L
+            return
+        }
+        if (length < coreLogOffset) coreLogOffset = 0L
+        if (length == coreLogOffset) return
+        val bytes = ByteArray((length - coreLogOffset).toInt())
+        RandomAccessFile(file, "r").use { raf ->
+            raf.seek(coreLogOffset)
+            raf.readFully(bytes)
+        }
+        val end = bytes.lastIndexOf('\n'.code.toByte())
+        if (end < 0) return
+        String(bytes, 0, end + 1, Charsets.UTF_8)
+            .lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .forEach { TunnelLogs.core(it) }
+        coreLogOffset += (end + 1).toLong()
+    }
+
     private fun readTunStats(): Pair<Long, Long> {
-        val name = findTunInterfaceName()
+        val name = tunInterfaceName()
         if (name != null) {
             val rx = readSysfsStat(name, "rx_bytes")
             val tx = readSysfsStat(name, "tx_bytes")
             if (rx != null && tx != null) return rx to tx
         }
-        // Fallback for devices that hide per-interface counters from apps.
+        // Fallback for devices that hide per-interface counters from apps. Device totals count
+        // a byte twice (once on the TUN, once on the physical link), so subtract this app's own
+        // traffic, which is the encrypted carrier traffic on the physical link because the app
+        // is excluded from the VPN. This is an estimate, not an exact counter.
+        val myUid = android.os.Process.myUid()
         val totalRx = android.net.TrafficStats.getTotalRxBytes().coerceAtLeast(0)
         val totalTx = android.net.TrafficStats.getTotalTxBytes().coerceAtLeast(0)
-        return (totalRx - statsBaselineRx).coerceAtLeast(0) to
-            (totalTx - statsBaselineTx).coerceAtLeast(0)
+        val ownRx = android.net.TrafficStats.getUidRxBytes(myUid).coerceAtLeast(0)
+        val ownTx = android.net.TrafficStats.getUidTxBytes(myUid).coerceAtLeast(0)
+        val rx = (totalRx - statsBaselineRx) - (ownRx - ownBaselineRx)
+        val tx = (totalTx - statsBaselineTx) - (ownTx - ownBaselineTx)
+        return rx.coerceAtLeast(0) to tx.coerceAtLeast(0)
     }
 
     private fun readSysfsStat(name: String, key: String): Long? = runCatching {
         File("/sys/class/net/$name/statistics/$key").readText().trim().toLong()
     }.getOrNull()
+
+    /** The TUN name does not change while connected, so look it up once per connection. */
+    private fun tunInterfaceName(): String? =
+        cachedTunName ?: findTunInterfaceName().also { cachedTunName = it }
 
     private fun findTunInterfaceName(): String? = runCatching {
         val interfaces = NetworkInterface.getNetworkInterfaces() ?: return null
@@ -437,20 +535,26 @@ class V2TunVpnService : VpnService() {
 
     private fun activeNetworkLabel(): String = runCatching {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val networks = cm.allNetworks
-        for (network in networks) {
+        // Prefer the tracked default network; it is the one traffic actually uses.
+        defaultNetwork?.let { network ->
+            cm.getNetworkCapabilities(network)?.let { return networkLabel(it) }
+        }
+        // Before the watcher has reported anything, fall back to scanning.
+        for (network in cm.allNetworks) {
             val caps = cm.getNetworkCapabilities(network) ?: continue
             if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
             if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
-            return when {
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Mobile data"
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
-                else -> "Network"
-            }
+            return networkLabel(caps)
         }
         "Network"
     }.getOrDefault("Network")
+
+    private fun networkLabel(caps: NetworkCapabilities): String = when {
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Mobile data"
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
+        else -> "Network"
+    }
 
     private fun activeUnderlyingNetworks(): List<android.net.Network> = runCatching {
         val connectivity = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -657,6 +761,8 @@ class V2TunVpnService : VpnService() {
     }
 
     private fun closeTunnel() {
+        unregisterNetworkWatcher()
+        cachedTunName = null
         runCatching { tunInterface?.close() }
         tunInterface = null
         currentProfile = null
@@ -782,7 +888,7 @@ class V2TunVpnService : VpnService() {
             value /= 1024
             index++
         }
-        return String.format("%.1f %s", value, units[index.coerceAtLeast(0)])
+        return String.format(Locale.getDefault(), "%.1f %s", value, units[index.coerceAtLeast(0)])
     }
 
     companion object {
